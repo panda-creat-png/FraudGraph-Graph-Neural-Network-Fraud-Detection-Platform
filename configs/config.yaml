@@ -1,0 +1,37 @@
+# FraudGraph Configuration
+app:
+  name: "FraudGraph"
+  version: "1.0.0"
+  environment: "development"
+  debug: true
+
+database:
+  url: "sqlite:///./data/fraudgraph.db"
+  echo: false
+
+data:
+  default_accounts: 250
+  default_transactions: 3500
+  fraud_rate: 0.05
+  random_seed: 42
+  time_window_hours: 168  # 7 days of simulated history
+
+graph:
+  rolling_windows_hours: [1, 24, 168]
+  cycle_max_length: 3
+  ego_net_hops: 2
+
+models:
+  test_size: 0.15
+  val_size: 0.15
+  review_capacity_percent: 0.05
+  random_seed: 42
+  gnn:
+    hidden_dim: 32
+    num_layers: 2
+    epochs: 40
+    learning_rate: 0.01
+
+streaming:
+  default_event_rate: 2.0  # transactions per second in streaming demo
+  buffer_size: 50

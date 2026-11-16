@@ -1,0 +1,42 @@
+name: FraudGraph CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Verify synthetic data generation
+        run: |
+          python -c "from fraudgraph.data.loader import DataLoader; DataLoader().load_or_generate_synthetic(force_regenerate=True)"
+
+      - name: Run model training pipeline
+        run: |
+          python -m fraudgraph.models.pipeline
+
+      - name: Run pytest test suite
+        run: |
+          pytest --verbose

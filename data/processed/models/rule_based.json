@@ -1,0 +1,44 @@
+{
+  "model_name": "RuleEngine_Baseline",
+  "threshold": 0.21,
+  "rules_config": {
+    "velocity_burst": {
+      "min_count_1h": 4,
+      "min_amount": 200.0,
+      "score": 0.4
+    },
+    "device_sharing_nexus": {
+      "min_shared_devices": 3,
+      "score": 0.4
+    },
+    "circular_wash_trading": {
+      "score": 0.35
+    },
+    "amount_spike": {
+      "min_ratio": 4.0,
+      "min_amount": 500.0,
+      "score": 0.25
+    },
+    "high_concentration": {
+      "min_hhi": 0.85,
+      "min_tx_24h": 3,
+      "score": 0.2
+    }
+  },
+  "metrics": {
+    "threshold": 0.21,
+    "precision": 0.4286,
+    "recall": 1.0,
+    "f1": 0.6,
+    "roc_auc": 1.0,
+    "pr_auc": 1.0,
+    "fpr": 0.0315,
+    "tp": 12,
+    "fp": 16,
+    "tn": 492,
+    "fn": 0,
+    "review_capacity_percent": 0.05,
+    "precision_at_capacity": 0.4615,
+    "recall_at_capacity": 1.0
+  }
+}
