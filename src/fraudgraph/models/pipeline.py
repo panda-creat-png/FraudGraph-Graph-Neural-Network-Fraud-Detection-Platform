@@ -56,6 +56,7 @@ class TrainingPipeline:
         # 2. Extract Features Incrementally (Zero Leakage)
         logger.info("Extracting temporal graph features incrementally...")
         extractor = FeatureExtractor()
+        transactions_df = transactions_df.sort_values("timestamp", kind="stable").reset_index(drop=True)
         features_df = extractor.extract_batch_incremental(transactions_df)
 
         # Attach non-duplicate features
@@ -64,7 +65,7 @@ class TrainingPipeline:
 
         # 3. Time-Based Train / Validation / Test Split
         # Chronological sort guarantees no future lookahead
-        full_df = full_df.sort_values(by="timestamp").reset_index(drop=True)
+        full_df = full_df.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
         n = len(full_df)
         n_train = int(n * (1.0 - settings.VAL_SIZE - settings.TEST_SIZE))
         n_val = int(n * settings.VAL_SIZE)
@@ -147,6 +148,7 @@ class TrainingPipeline:
         # Save to ModelRun in DB
         db = SessionLocal()
         try:
+            db.query(ModelRun).filter_by(is_active=True).update({"is_active": False})
             for m_type, m_metrics in results.items():
                 run = ModelRun(
                     run_id=f"RUN_{m_type.upper()}_{int(pd.Timestamp.utcnow().timestamp())}",
@@ -154,7 +156,7 @@ class TrainingPipeline:
                     metrics=m_metrics,
                     config={"seed": settings.RANDOM_SEED, "capacity": settings.REVIEW_CAPACITY_PERCENT},
                     threshold=m_metrics["threshold"],
-                    is_active=True
+                    is_active=(m_type == settings.ACTIVE_MODEL)
                 )
                 db.add(run)
             db.commit()

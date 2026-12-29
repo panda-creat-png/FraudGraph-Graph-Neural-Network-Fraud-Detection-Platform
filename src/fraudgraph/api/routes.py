@@ -1,10 +1,10 @@
 """FastAPI endpoints for scoring, alerts, graph neighborhood queries, and streaming."""
 
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from sqlalchemy import desc, func, or_
 
 from fraudgraph.db.session import get_db
 from fraudgraph.db.models import Account, Transaction, Alert, ModelRun
@@ -19,8 +19,16 @@ from fraudgraph.api.schemas import (
     AlertItem,
     AlertListResponse,
     AlertNeighborhoodResponse,
+    AlertUpdateRequest,
     IngestionResponse,
-    StreamStatusResponse
+    StreamStatusResponse,
+    AnalyticsOverviewResponse,
+    TrendPoint,
+    RiskBin,
+    TopRiskAccount,
+    AccountSummary,
+    AccountListResponse,
+    AccountNeighborhoodResponse,
 )
 from fraudgraph.api.service import fraud_service
 from fraudgraph.streaming.simulator import stream_simulator
@@ -67,6 +75,14 @@ def list_models():
     return ModelsResponse(
         active_model=fraud_service.active_model_name,
         models=model_list
+    )
+
+
+@router.post("/score/preview", response_model=ScoreResponse, tags=["Scoring"])
+def preview_transaction(payload: ScoreRequest):
+    """Evaluate a scenario without adding a transfer or creating an alert."""
+    return fraud_service.score_transaction(
+        payload.model_dump(), model_override=payload.model_override, preview=True
     )
 
 
@@ -141,7 +157,7 @@ def ingest_transaction(payload: ScoreRequest, db: Session = Depends(get_db)):
     db.commit()
 
     # Score and update live graph
-    score_res = fraud_service.score_transaction(tx_dict, persist_alert=True, db=db)
+    score_res = fraud_service.score_transaction(tx_dict, model_override=payload.model_override, persist_alert=True, db=db)
 
     return IngestionResponse(
         status="ingested",
@@ -159,6 +175,8 @@ def list_alerts(
     min_risk: Optional[float] = Query(None, ge=0.0, le=1.0, description="Minimum risk score"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    search: Optional[str] = Query(None, max_length=128),
+    tiers: Optional[List[str]] = Query(None),
     db: Session = Depends(get_db)
 ):
     """List recent fraud triage alerts with filtering and pagination."""
@@ -169,8 +187,14 @@ def list_alerts(
     if min_risk is not None:
         query = query.filter(Alert.risk_score >= min_risk)
 
+    if tiers:
+        query = query.filter(Alert.risk_level.in_([tier.upper() for tier in tiers]))
+    if search and search.strip():
+        fields = (Alert.alert_id, Alert.transaction_id, Transaction.sender_id, Transaction.receiver_id)
+        query = query.filter(or_(*(field.icontains(search.strip(), autoescape=True) for field in fields)))
+
     total_count = query.count()
-    alerts_records = query.order_by(Alert.timestamp.desc()).offset(offset).limit(limit).all()
+    alerts_records = query.order_by(Alert.timestamp.desc(), Alert.alert_id).offset(offset).limit(limit).all()
 
     alert_items = []
     for a in alerts_records:
@@ -187,6 +211,7 @@ def list_alerts(
             model_name=a.model_name,
             explanation_summary=a.explanation_summary,
             status=a.status,
+            notes=a.notes,
             reviewed_at=a.reviewed_at
         ))
 
@@ -262,3 +287,277 @@ def reset_stream():
 def get_stream_status():
     """Get current streaming simulator status."""
     return StreamStatusResponse(**stream_simulator.get_status())
+
+
+ALLOWED_ALERT_STATUSES = {"NEW", "INVESTIGATING", "CONFIRMED_FRAUD", "FALSE_POSITIVE", "RESOLVED"}
+
+
+@router.patch("/alerts/{alert_id}", response_model=AlertItem, tags=["Alerts"])
+def update_alert_status(
+    alert_id: str,
+    payload: AlertUpdateRequest,
+    db: Session = Depends(get_db)
+):
+    """Update investigator triage status and notes for an alert."""
+    new_status = payload.status.upper().strip()
+    if new_status not in ALLOWED_ALERT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid status '{payload.status}'. Must be one of {sorted(ALLOWED_ALERT_STATUSES)}"
+        )
+
+    alert = db.query(Alert).filter_by(alert_id=alert_id).first()
+    if not alert:
+        raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found")
+
+    alert.status = new_status
+    if payload.notes is not None:
+        alert.notes = payload.notes
+    alert.reviewed_at = datetime.utcnow()
+    db.commit()
+    db.refresh(alert)
+
+    tx = alert.transaction
+    return AlertItem(
+        alert_id=alert.alert_id,
+        transaction_id=alert.transaction_id,
+        timestamp=alert.timestamp,
+        sender_id=tx.sender_id if tx else "UNKNOWN",
+        receiver_id=tx.receiver_id if tx else "UNKNOWN",
+        amount=tx.amount if tx else 0.0,
+        risk_score=alert.risk_score,
+        risk_level=alert.risk_level,
+        model_name=alert.model_name,
+        explanation_summary=alert.explanation_summary,
+        status=alert.status,
+        notes=alert.notes,
+        reviewed_at=alert.reviewed_at
+    )
+
+
+@router.get("/analytics/overview", response_model=AnalyticsOverviewResponse, tags=["Analytics"])
+def get_analytics_overview(db: Session = Depends(get_db)):
+    """Aggregate transaction volume, alert trends, risk score distribution, and top risky accounts."""
+    total_accounts = db.query(func.count(Account.account_id)).scalar() or 0
+    tx_rows = db.query(Transaction.transaction_id, Transaction.timestamp, Transaction.amount, Transaction.sender_id).all()
+    alert_rows = db.query(Alert).join(Transaction, Alert.transaction_id == Transaction.transaction_id).all()
+    unlinked_alerts = db.query(Alert).filter(~Alert.transaction.has()).count()
+
+    total_transactions = len(tx_rows)
+    total_alerts = len(alert_rows)
+
+    # Group transactions by 6-hour buckets (or hourly if span < 24h) for trend visualization
+    bucket_map: Dict[str, Dict[str, Any]] = {}
+    for _, ts, amt, _ in tx_rows:
+        if ts is None:
+            continue
+        bucket_dt = ts.replace(minute=0, second=0, microsecond=0, hour=(ts.hour // 6) * 6)
+        key = bucket_dt.strftime("%Y-%m-%d %H:00")
+        if key not in bucket_map:
+            bucket_map[key] = {"tx_count": 0, "tx_volume": 0.0, "alert_count": 0}
+        bucket_map[key]["tx_count"] += 1
+        bucket_map[key]["tx_volume"] += float(amt or 0.0)
+
+    status_breakdown: Dict[str, int] = {
+        "NEW": 0,
+        "INVESTIGATING": 0,
+        "CONFIRMED_FRAUD": 0,
+        "FALSE_POSITIVE": 0,
+        "RESOLVED": 0,
+    }
+    risk_level_breakdown: Dict[str, int] = {
+        "CRITICAL": 0,
+        "HIGH": 0,
+        "MEDIUM": 0,
+        "LOW": 0,
+    }
+    bins = [
+        ("0.0-0.2", 0.0, 0.2),
+        ("0.2-0.4", 0.2, 0.4),
+        ("0.4-0.6", 0.4, 0.6),
+        ("0.6-0.8", 0.6, 0.8),
+        ("0.8-1.0", 0.8, 1.01),
+    ]
+    bin_counts = {label: 0 for label, _, _ in bins}
+
+    open_alerts = 0
+    critical_alerts = 0
+    confirmed_fraud_alerts = 0
+    flagged_volume = 0.0
+    risk_scores: List[float] = []
+    acc_stats: Dict[str, Dict[str, Any]] = {}
+
+    for a in alert_rows:
+        score = float(a.risk_score or 0.0)
+        risk_scores.append(score)
+        status_key = (a.status or "NEW").upper()
+        status_breakdown[status_key] = status_breakdown.get(status_key, 0) + 1
+        if status_key in ("NEW", "INVESTIGATING"):
+            open_alerts += 1
+        if status_key == "CONFIRMED_FRAUD":
+            confirmed_fraud_alerts += 1
+
+        lvl = (a.risk_level or "LOW").upper()
+        risk_level_breakdown[lvl] = risk_level_breakdown.get(lvl, 0) + 1
+        if lvl == "CRITICAL":
+            critical_alerts += 1
+
+        for label, lo, hi in bins:
+            if lo <= score < hi:
+                bin_counts[label] += 1
+                break
+
+        if a.timestamp:
+            b_dt = a.timestamp.replace(minute=0, second=0, microsecond=0, hour=(a.timestamp.hour // 6) * 6)
+            b_key = b_dt.strftime("%Y-%m-%d %H:00")
+            if b_key not in bucket_map:
+                bucket_map[b_key] = {"tx_count": 0, "tx_volume": 0.0, "alert_count": 0}
+            bucket_map[b_key]["alert_count"] += 1
+
+        tx = a.transaction
+        amt = float(tx.amount) if tx else 0.0
+        flagged_volume += amt
+        if tx:
+            sid = tx.sender_id
+            if sid not in acc_stats:
+                acc_stats[sid] = {"alert_count": 0, "max_risk_score": 0.0, "total_flagged_amount": 0.0}
+            acc_stats[sid]["alert_count"] += 1
+            acc_stats[sid]["max_risk_score"] = max(acc_stats[sid]["max_risk_score"], score)
+            acc_stats[sid]["total_flagged_amount"] += amt
+
+    trends = [
+        TrendPoint(
+            bucket=k,
+            tx_count=v["tx_count"],
+            tx_volume=round(v["tx_volume"], 2),
+            alert_count=v["alert_count"],
+        )
+        for k, v in sorted(bucket_map.items())
+    ]
+
+    risk_distribution = [RiskBin(range_label=label, count=bin_counts[label]) for label, _, _ in bins]
+
+    top_risk_accounts = [
+        TopRiskAccount(
+            account_id=acc_id,
+            alert_count=stats["alert_count"],
+            max_risk_score=round(stats["max_risk_score"], 4),
+            total_flagged_amount=round(stats["total_flagged_amount"], 2),
+        )
+        for acc_id, stats in sorted(
+            acc_stats.items(),
+            key=lambda kv: (-kv[1]["alert_count"], -kv[1]["max_risk_score"])
+        )[:10]
+    ]
+
+    avg_risk = round(sum(risk_scores) / len(risk_scores), 4) if risk_scores else 0.0
+
+    return AnalyticsOverviewResponse(
+        total_accounts=total_accounts,
+        total_transactions=total_transactions,
+        total_alerts=total_alerts,
+        unlinked_alerts=unlinked_alerts,
+        open_alerts=open_alerts,
+        critical_alerts=critical_alerts,
+        confirmed_fraud_alerts=confirmed_fraud_alerts,
+        flagged_volume=round(flagged_volume, 2),
+        avg_risk_score=avg_risk,
+        graph_nodes=fraud_service.live_graph.number_of_nodes(),
+        graph_edges=fraud_service.live_graph.number_of_edges(),
+        trends=trends,
+        risk_distribution=risk_distribution,
+        status_breakdown=status_breakdown,
+        risk_level_breakdown=risk_level_breakdown,
+        top_risk_accounts=top_risk_accounts,
+    )
+
+
+@router.get("/accounts", response_model=AccountListResponse, tags=["Accounts"])
+def list_accounts(
+    search: Optional[str] = Query(None, description="Substring search on account_id"),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db)
+):
+    """List accounts with graph degree and alert metrics, prioritizing high-risk or high-activity accounts."""
+    query = db.query(Account)
+    if search:
+        query = query.filter(Account.account_id.ilike(f"%{search}%"))
+    accounts = query.all()
+
+    # Build alert lookup by sender_id
+    alert_map: Dict[str, Dict[str, Any]] = {}
+    for a in db.query(Alert).all():
+        if a.transaction:
+            sid = a.transaction.sender_id
+            if sid not in alert_map:
+                alert_map[sid] = {"count": 0, "max_score": 0.0}
+            alert_map[sid]["count"] += 1
+            alert_map[sid]["max_score"] = max(alert_map[sid]["max_score"], float(a.risk_score or 0.0))
+
+    graph = fraud_service.live_graph
+    summaries = []
+    for acc in accounts:
+        aid = acc.account_id
+        in_deg = graph.in_degree(aid) if aid in graph else 0
+        out_deg = graph.out_degree(aid) if aid in graph else 0
+        a_info = alert_map.get(aid, {"count": 0, "max_score": 0.0})
+        summaries.append(AccountSummary(
+            account_id=aid,
+            account_type=acc.account_type or "consumer",
+            in_degree=in_deg,
+            out_degree=out_deg,
+            alert_count=a_info["count"],
+            max_risk_score=round(a_info["max_score"], 4),
+        ))
+
+    summaries.sort(key=lambda s: (-s.alert_count, -(s.in_degree + s.out_degree), s.account_id))
+    return AccountListResponse(total_count=len(summaries), accounts=summaries[:limit])
+
+
+@router.get("/accounts/{account_id}/neighborhood", response_model=AccountNeighborhoodResponse, tags=["Accounts"])
+def get_account_neighborhood(
+    account_id: str,
+    hops: int = Query(2, ge=1, le=3),
+    max_nodes: int = Query(40, ge=5, le=100),
+    db: Session = Depends(get_db)
+):
+    """Extract live ego-network subgraph for any account in the transaction graph."""
+    acc = db.query(Account).filter_by(account_id=account_id).first()
+    graph = fraud_service.live_graph
+
+    if not acc and account_id not in graph:
+        raise HTTPException(status_code=404, detail=f"Account {account_id} not found")
+
+    subgraph = fraud_service.graph_builder.extract_neighborhood_subgraph(
+        graph=graph,
+        center_node=account_id,
+        hops=hops,
+        max_nodes=max_nodes
+    )
+
+    in_deg = graph.in_degree(account_id) if account_id in graph else 0
+    out_deg = graph.out_degree(account_id) if account_id in graph else 0
+
+    alert_count = (
+        db.query(func.count(Alert.alert_id))
+        .join(Transaction, Alert.transaction_id == Transaction.transaction_id)
+        .filter((Transaction.sender_id == account_id) | (Transaction.receiver_id == account_id))
+        .scalar()
+        or 0
+    )
+
+    shared_dev_accounts = set()
+    for _, acc_set in fraud_service.device_accounts.items():
+        if account_id in acc_set and len(acc_set) > 1:
+            shared_dev_accounts.update(acc_set)
+    shared_dev_accounts.discard(account_id)
+
+    return AccountNeighborhoodResponse(
+        account_id=account_id,
+        account_type=acc.account_type if acc else "consumer",
+        in_degree=in_deg,
+        out_degree=out_deg,
+        alert_count=alert_count,
+        shared_devices_count=len(shared_dev_accounts),
+        subgraph=subgraph,
+    )

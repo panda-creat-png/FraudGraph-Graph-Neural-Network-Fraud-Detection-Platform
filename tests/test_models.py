@@ -95,3 +95,12 @@ def test_model_evaluator_and_validation_threshold_selection():
     assert metrics["roc_auc"] == 1.0
     assert metrics["pr_auc"] == 1.0
     assert metrics["precision_at_capacity"] == 1.0
+
+
+def test_graphsage_scores_are_independent_of_batch(mock_dataset):
+    df, y = mock_dataset
+    model = GraphSAGEModel(hidden_dim=8, epochs=2).fit(df, y)
+    sample = df.iloc[[1, 11, 21, 31]].copy()
+    sample.loc[31, "receiver_id"] = sample.loc[31, "sender_id"]
+    single = [model.predict_proba(sample.iloc[i:i+1])[0] for i in range(len(sample))]
+    np.testing.assert_allclose(model.predict_proba(sample), single, atol=1e-6)

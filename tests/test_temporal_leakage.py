@@ -76,3 +76,10 @@ def test_zero_temporal_leakage_invariance():
         assert v1 == pytest.approx(v2, abs=1e-5), (
             f"TEMPORAL LEAKAGE DETECTED on {feature_name}: {v1} != {v2}"
         )
+
+
+def test_simultaneous_transfers_share_history():
+    tx = dict(sender_id="A", receiver_id="B", amount=20, timestamp=datetime(2026, 1, 1))
+    df = pd.DataFrame([dict(tx, transaction_id=str(i)) for i in range(2)])
+    features = FeatureExtractor().extract_batch_incremental(df)
+    assert features.sender_tx_count_1h.tolist() == [0, 0]

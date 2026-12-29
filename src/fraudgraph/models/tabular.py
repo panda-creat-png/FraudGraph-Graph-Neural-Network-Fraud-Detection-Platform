@@ -76,7 +76,7 @@ class TabularBaselineModel(BaseFraudModel):
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        """Predict calibrated probability of fraud."""
+        """Predict a model risk score between zero and one."""
         X_mat = X[self.feature_names].fillna(0.0).values
         if self.model_type == "logistic_regression":
             X_mat = self.scaler.transform(X_mat)
@@ -103,22 +103,22 @@ class TabularBaselineModel(BaseFraudModel):
                     "contribution": round(contrib, 4)
                 })
         else:
-            # Tree-based importance ranking: score feature value against population scale
-            # We scale feature values by overall feature importances
-            feat_imp = getattr(self.model, "feature_importances_", None)
-            if feat_imp is None:
-                # Fallback: estimate importance by simple normalized weighting
-                feat_imp = np.ones(len(self.feature_names)) / len(self.feature_names)
-
-            for f_name, imp, raw_val in zip(self.feature_names, feat_imp, row_df.values[0]):
-                # Heuristic attribution for tree ensemble: positive indicator if value is elevated
-                val = float(raw_val)
-                contrib = float(imp * (1.0 if val > 0 else 0.0))
-                feature_contributions.append({
-                    "feature": f_name,
-                    "value": round(val, 3),
-                    "contribution": round(contrib, 4)
-                })
+            # Local score drops relative to an absent signal. Perturb the
+            # amount and its log together. These effects are not additive.
+            values = row_df.to_numpy(dtype=float)[0]
+            probes = np.tile(values, (len(values), 1))
+            np.fill_diagonal(probes, 0.0)
+            probes[self.feature_names.index("amount"), self.feature_names.index("log_amount")] = 0
+            for name in ("sender_device_shared_count", "sender_ip_shared_count"):
+                i = self.feature_names.index(name)
+                probes[i, i] = 1.0
+            drops = prob - self.model.predict_proba(probes)[:, 1]
+            for name, value, drop in zip(self.feature_names, values, drops):
+                if name != "log_amount":
+                    feature_contributions.append({
+                        "feature": name, "value": round(float(value), 3),
+                        "contribution": round(float(drop), 6),
+                    })
 
         # Sort by highest positive contribution (risk pushers)
         feature_contributions.sort(key=lambda x: -x["contribution"])

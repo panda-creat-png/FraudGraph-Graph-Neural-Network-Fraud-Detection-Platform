@@ -3,11 +3,11 @@
 [![CI](https://github.com/example/fraudgraph/actions/workflows/ci.yml/badge.svg)](https://github.com/example/fraudgraph/actions)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.37+-FF4B4B.svg)](https://streamlit.io/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-1.67+-FF4B4B.svg)](https://streamlit.io/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-CPU_Friendly-EE4C2C.svg)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-> **Decision Support Notice:** FraudGraph produces probability-calibrated risk scores and topological evidence signals to prioritize compliance triage. It provides decision support for human investigators and does not claim to autonomously prove fraud.
+> **Decision Support Notice:** FraudGraph produces model risk scores and topological evidence signals to prioritize compliance triage. It provides decision support for human investigators and does not claim to autonomously prove fraud.
 
 ---
 
@@ -97,11 +97,15 @@ Models are evaluated on an unseen chronological holdout test set (15% latest par
 
 | Model Architecture | Threshold | Precision | Recall | PR-AUC | ROC-AUC | Precision @ 5% Capacity |
 |:---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Rule-Based Baseline** | 0.350 | 1.000 | 1.000 | 1.000 | 1.000 | 0.4615 |
-| **Tabular HistGradientBoosting** | 0.999 | 1.000 | 0.9167 | 1.000 | 1.000 | 0.4615 |
-| **GraphSAGE GNN** | 0.700 | 0.857 | 1.000 | 0.887 | 0.998 | 0.4615 |
+| **Rule-Based Baseline** | 0.21 | 0.4286 | 1.0000 | 1.0000 | 1.0000 | 0.4615 |
+| **HistGradientBoosting (default)** | 0.18 | 0.9231 | 1.0000 | 1.0000 | 1.0000 | 0.4615 |
+| **GraphSAGE GNN** | 0.88 | 0.7143 | 0.8333 | 0.8737 | 0.9975 | 0.4615 |
 
-*Review Capacity Insight:* At an operational constraint where compliance analysts review only the top 5% highest-risk transactions (26 cases), **100% of all test-set fraud instances are successfully caught**.
+The default is `ACTIVE_MODEL=tabular`. Set `ACTIVE_MODEL=gnn` before starting the API to use the neural network. An explicit request override takes priority. The simulator follows the API default.
+
+With the bundled weights, validation F1 was 0.9286 for boosting and 0.8772 for GraphSAGE. On 520 subsequent synthetic transfers, boosting detected 12 of 12 fraud cases with one false alarm. GraphSAGE detected 10 with four false alarms. GraphSAGE now scores each row independently, matching single-request inference. Both models retained their saved thresholds.
+
+Run `python -m fraudgraph.models.benchmark` with the original cached transactions and weights to reproduce the comparison. Across three additional synthetic streams (seeds 101, 202 and 303), boosting missed 17 of 402 positives and raised 33 false alarms. GraphSAGE missed 35 and raised 55. These streams share the same generator. Real-world performance and calibration remain unverified.
 
 ---
 
@@ -211,8 +215,8 @@ Response payload:
   "risk_score": 0.884,
   "risk_level": "CRITICAL",
   "is_flagged": true,
-  "threshold": 0.700,
-  "model_name": "GraphSAGE_GNN",
+  "threshold": 0.180,
+  "model_name": "Tabular_Hist_Gradient_Boosting",
   "evidence_summary": [
     "Elevated velocity: 5 transactions initiated by sender in the past hour ($3,200.00 total).",
     "Device nexus detected: Hardware fingerprint shared across 4 distinct accounts.",
@@ -237,19 +241,13 @@ Response payload:
 
 ## 7. Interactive Dashboard Walkthrough
 
-1. **Triage & Alerts Console**:
-   - Executive KPIs showing active alerts, critical risk queue, and review states.
-   - Filterable alert table by risk score threshold slider and status.
-   - **One-click Alert Inspector**: Displays top risk drivers and visualizes the local **2-hop ego-net graph** with sender, receiver, and counterparties color-coded.
-2. **Model Evaluation Lab**:
-   - Comparative benchmark tables and bar charts contrasting Rule-Based, HistGradientBoosting, and GraphSAGE models.
-   - PR-AUC, ROC-AUC, and Precision @ 5% Human Review Capacity.
-3. **Streaming Simulator**:
-   - Start, pause, and reset chronological transaction stream replay.
-   - Speed slider (0.5 to 10 events/second) with live progress bar.
-   - Live transaction submission sandbox.
-4. **Graph Explorer**:
-   - Interactive account network topology inspector.
+Open [FraudGraph](http://localhost:8501) with the API running. The dashboard defaults to dark mode. Choose a different theme in Streamlit Settings.
+
+1. **Overview** shows transaction counts or dollar volume alongside alerts in six-hour intervals. Switch between severity tiers and score ranges. Select a flagged account to open its network.
+2. **Alert queue** searches account, transaction and alert IDs across all pages. Filter by tier, review status and minimum score. Select a case to review evidence, explore the sender or save notes and a decision.
+3. **Graph explorer** searches account IDs and shows one to three hops of transfers. Select a node and choose Explore to refocus the graph.
+4. **Simulator** previews scenarios through `POST /api/v1/score/preview` without saving transfers, changing the live graph or creating alerts. Checking Save writes the transfer through `POST /api/v1/transactions` even when the model finds no risk. Replay controls are in the separate Replay stream view.
+5. **Model performance** compares holdout metrics and shows precision, recall and false positive rates for the selected model.
 
 ---
 

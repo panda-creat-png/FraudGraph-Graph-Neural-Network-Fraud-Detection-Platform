@@ -103,7 +103,13 @@ class FraudExplainer:
                     evidence_bullets.append(g_sig)
 
         if not evidence_bullets:
-            evidence_bullets.append("Transaction behavior conforms to standard historical baselines.")
+            if top_features:
+                evidence_bullets.append(
+                    "Largest local score change when removing a signal: "
+                    + top_features[0]["feature"].replace("_", " ") + "."
+                )
+            else:
+                evidence_bullets.append("No predefined behavioral indicators triggered.")
 
         # 3. Neighborhood context summary
         sender_id = str(tx_row.get("sender_id", ""))

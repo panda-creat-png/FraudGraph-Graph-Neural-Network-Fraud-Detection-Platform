@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import List, Optional, Union, Any
+from typing import Literal, List, Optional, Union, Any
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     EGO_NET_HOURS: int = 48
 
     # ML & Evaluation
+    ACTIVE_MODEL: Literal["tabular", "gnn", "rule_based"] = "tabular"
     RANDOM_SEED: int = 42
     TEST_SIZE: float = 0.15
     VAL_SIZE: float = 0.15

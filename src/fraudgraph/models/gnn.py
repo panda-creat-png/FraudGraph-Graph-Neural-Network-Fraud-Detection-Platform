@@ -82,6 +82,9 @@ if HAS_TORCH:
             h1 = self.conv1(node_x, adj_norm)
             h2 = self.conv2(h1, adj_norm)
 
+            # Inference uses a separate two-node graph for every request.
+            if h2.ndim == 3:
+                h2 = h2.flatten(0, 1)
             h_u = h2[sender_idx]
             h_v = h2[receiver_idx]
 
@@ -240,31 +243,22 @@ class GraphSAGEModel(BaseFraudModel):
         if HAS_TORCH and self.model is not None:
             self.model.eval()
             with torch.no_grad():
-                # Map senders/receivers to known indices (or fallback to dummy 0 if unseen)
-                s_idx = [self.node_to_idx.get(str(s), 0) for s in X["sender_id"]]
-                r_idx = [self.node_to_idx.get(str(r), 0) for r in X["receiver_id"]]
+                # Match single-request scoring. Other rows (including later
+                # transactions by the same sender) must not change this score.
+                def tensor(columns):
+                    values = X[columns].fillna(0.0).to_numpy(dtype=np.float32, copy=True)
+                    return torch.as_tensor(values, device=self.device)
 
-                # Use historical node features & adjacency cached during fit or extracted
-                num_nodes = len(self.idx_to_node)
-                adj = np.eye(num_nodes, dtype=np.float32)
-                for u, v in zip(s_idx, r_idx):
-                    adj[u, v] += 1.0
-                deg = np.sum(adj, axis=1, keepdims=True)
-                deg[deg == 0] = 1.0
-                adj_norm = adj / deg
-
-                raw_node_feats = X[self.node_feature_cols].fillna(0.0).values.astype(np.float32)
-                node_x = np.zeros((num_nodes, len(self.node_feature_cols)), dtype=np.float32)
-                for u, f in zip(s_idx, raw_node_feats):
-                    node_x[u] = f
-
-                edge_x = X[self.edge_feature_cols].fillna(0.0).values.astype(np.float32)
-
-                t_node_x = torch.from_numpy(node_x).to(self.device)
-                t_adj_norm = torch.from_numpy(adj_norm).to(self.device)
-                t_s_idx = torch.tensor(s_idx, dtype=torch.int64, device=self.device)
-                t_r_idx = torch.tensor(r_idx, dtype=torch.int64, device=self.device)
-                t_edge_x = torch.from_numpy(edge_x).to(self.device)
+                sender = tensor(self.node_feature_cols)
+                t_node_x = torch.stack((sender, torch.zeros_like(sender)), dim=1)
+                t_edge_x = tensor(self.edge_feature_cols)
+                t_s_idx = torch.arange(len(X), device=self.device) * 2
+                same = torch.as_tensor(
+                    (X["sender_id"] == X["receiver_id"]).to_numpy(dtype=bool, copy=True), device=self.device
+                )
+                t_r_idx = t_s_idx + (~same).long()
+                t_adj_norm = sender.new_tensor([[0.5, 0.5], [0.0, 1.0]]).repeat(len(X), 1, 1)
+                t_adj_norm[same, 0] = sender.new_tensor([1.0, 0.0])
 
                 logits = self.model(t_node_x, t_adj_norm, t_s_idx, t_r_idx, t_edge_x)
                 probs = torch.sigmoid(logits).cpu().numpy()

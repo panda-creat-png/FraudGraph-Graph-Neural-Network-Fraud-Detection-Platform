@@ -38,10 +38,11 @@ class FraudService:
         self.explainer = FraudExplainer()
         
         self.models: Dict[str, Any] = {}
-        self.active_model_name = "gnn"
+        self.active_model_name = settings.ACTIVE_MODEL
         
         # In-memory dynamic transaction graph & identifier indices
         self.live_graph = nx.MultiDiGraph()
+        self.latest_timestamp = datetime.min
         self.device_accounts: Dict[str, set] = {}
         self.ip_accounts: Dict[str, set] = {}
 
@@ -105,13 +106,17 @@ class FraudService:
         else:
             self.models["gnn"].threshold = 0.45
 
-        # Choose best active model based on presence
-        if (gnn_path.parent / "gnn.meta.json").exists():
-            self.active_model_name = "gnn"
-        elif tab_path.exists():
-            self.active_model_name = "tabular"
-        else:
-            self.active_model_name = "rule_based"
+        # A missing artifact must never route requests to an unfitted estimator.
+        available = {"rule_based"}
+        if self.models["tabular"].is_fitted:
+            available.add("tabular")
+        if self.models["gnn"].is_fitted and self.models["gnn"].model is not None:
+            available.add("gnn")
+        self.models = {k: model for k, model in self.models.items() if k in available}
+        self.active_model_name = next(
+            name for name in (settings.ACTIVE_MODEL, "tabular", "gnn", "rule_based")
+            if name in available
+        )
 
         logger.info("Loaded models: %s. Active: %s", list(self.models.keys()), self.active_model_name)
 
@@ -148,6 +153,8 @@ class FraudService:
         ip_address: Optional[str] = None
     ):
         """Update in-memory live graph and bipartite lookups."""
+        timestamp = self._utc_naive(timestamp)
+        self.latest_timestamp = max(timestamp, self.latest_timestamp)
         self.live_graph.add_edge(
             sender_id,
             receiver_id,
@@ -168,24 +175,47 @@ class FraudService:
                 self.ip_accounts[ip_address] = set()
             self.ip_accounts[ip_address].add(sender_id)
 
+    @staticmethod
+    def _utc_naive(value):
+        return pd.to_datetime(value, utc=True).tz_localize(None).to_pydatetime()
+
+    def _history_before(self, timestamp):
+        """Replay and delayed requests must exclude future transfers and identity links."""
+        if timestamp > self.latest_timestamp:
+            return self.live_graph, self.device_accounts, self.ip_accounts
+        graph = nx.MultiDiGraph()
+        devices, ips = {}, {}
+        for source, target, key, edge in self.live_graph.edges(keys=True, data=True):
+            if edge["timestamp"] >= timestamp:
+                continue
+            graph.add_edge(source, target, key=key, **edge)
+            if edge.get("device_id"):
+                devices.setdefault(edge["device_id"], set()).add(source)
+            if edge.get("ip_address"):
+                ips.setdefault(edge["ip_address"], set()).add(source)
+        return graph, devices, ips
+
     def score_transaction(
         self,
         tx: Dict[str, Any],
         model_override: Optional[str] = None,
         persist_alert: bool = True,
-        db: Optional[Session] = None
+        db: Optional[Session] = None,
+        preview: bool = False,
     ) -> Dict[str, Any]:
         """Score a transaction against the historical graph strictly prior to its timestamp."""
         # Select active model
         m_name = (model_override or self.active_model_name).lower()
         model = self.models.get(m_name, self.models[self.active_model_name])
 
+        tx = {**tx, "timestamp": self._utc_naive(tx["timestamp"])}
+        graph, devices, ips = self._history_before(tx["timestamp"])
         # 1. Extract features strictly before adding transaction to graph
         features = self.feature_extractor.extract_single(
             tx=tx,
-            historical_graph=self.live_graph,
-            device_accounts=self.device_accounts,
-            ip_accounts=self.ip_accounts
+            historical_graph=graph,
+            device_accounts=devices,
+            ip_accounts=ips
         )
 
         # Merge transaction metadata into feature row
@@ -195,9 +225,12 @@ class FraudService:
         explanation = self.explainer.explain(
             tx_row=merged_row,
             model=model,
-            graph=self.live_graph,
-            device_accounts=self.device_accounts
+            graph=graph,
+            device_accounts=devices
         )
+
+        if preview:
+            return {**explanation, "alert_id": None}
 
         # 3. Create Alert if Flagged and persist
         alert_id = None

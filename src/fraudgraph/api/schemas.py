@@ -95,6 +95,7 @@ class AlertItem(BaseModel):
     model_name: str
     explanation_summary: str
     status: str
+    notes: Optional[str] = None
     reviewed_at: Optional[datetime] = None
 
 
@@ -147,3 +148,70 @@ class StreamStatusResponse(BaseModel):
     playback_speed: float
     total_alerts_emitted: int
     last_event_time: Optional[datetime] = None
+
+
+class AlertUpdateRequest(BaseModel):
+    status: str = Field(..., description="NEW, INVESTIGATING, CONFIRMED_FRAUD, FALSE_POSITIVE, RESOLVED")
+    notes: Optional[str] = Field(default=None, max_length=2000)
+
+
+class TrendPoint(BaseModel):
+    bucket: str
+    tx_count: int
+    tx_volume: float
+    alert_count: int
+
+
+class RiskBin(BaseModel):
+    range_label: str
+    count: int
+
+
+class TopRiskAccount(BaseModel):
+    account_id: str
+    alert_count: int
+    max_risk_score: float
+    total_flagged_amount: float
+
+
+class AnalyticsOverviewResponse(BaseModel):
+    total_accounts: int
+    total_transactions: int
+    total_alerts: int
+    unlinked_alerts: int = 0
+    open_alerts: int
+    critical_alerts: int
+    confirmed_fraud_alerts: int
+    flagged_volume: float
+    avg_risk_score: float
+    graph_nodes: int
+    graph_edges: int
+    trends: List[TrendPoint]
+    risk_distribution: List[RiskBin]
+    status_breakdown: Dict[str, int]
+    risk_level_breakdown: Dict[str, int]
+    top_risk_accounts: List[TopRiskAccount]
+
+
+class AccountSummary(BaseModel):
+    account_id: str
+    account_type: str
+    in_degree: int
+    out_degree: int
+    alert_count: int
+    max_risk_score: float
+
+
+class AccountListResponse(BaseModel):
+    total_count: int
+    accounts: List[AccountSummary]
+
+
+class AccountNeighborhoodResponse(BaseModel):
+    account_id: str
+    account_type: str
+    in_degree: int
+    out_degree: int
+    alert_count: int
+    shared_devices_count: int
+    subgraph: Dict[str, Any]

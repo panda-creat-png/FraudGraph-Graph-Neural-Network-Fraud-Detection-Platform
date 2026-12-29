@@ -2,6 +2,7 @@
 
 import math
 from datetime import datetime, timedelta
+from itertools import groupby
 from typing import Dict, Any, List, Optional
 import networkx as nx
 import numpy as np
@@ -171,52 +172,48 @@ class FeatureExtractor:
         a graph containing strictly transactions 0 to i-1.
         """
         # Ensure chronological ordering
-        df = transactions_df.sort_values(by="timestamp").reset_index(drop=True)
+        df = transactions_df.sort_values(by="timestamp", kind="stable").reset_index(drop=True)
 
         graph = nx.MultiDiGraph()
         device_accounts: Dict[str, set] = {}
         ip_accounts: Dict[str, set] = {}
 
         rows = []
-        for _, row in df.iterrows():
-            tx_dict = row.to_dict()
-            # 1. Extract features strictly before adding this transaction
-            feat = self.extract_single(
-                tx=tx_dict,
-                historical_graph=graph,
-                device_accounts=device_accounts,
-                ip_accounts=ip_accounts
-            )
-            rows.append(feat)
+        # Transfers with identical timestamps share the same prior history.
+        records = df.to_dict("records")
+        for _, group in groupby(records, key=lambda tx: tx["timestamp"]):
+            batch = list(group)
+            for tx in batch:
+                rows.append(self.extract_single(tx, graph, device_accounts, ip_accounts))
+            for row in batch:
+                # 2. Add current transaction to the running historical graph
+                s_id = str(row["sender_id"])
+                r_id = str(row["receiver_id"])
+                t_val = pd.to_datetime(row["timestamp"]).to_pydatetime()
+                amt_val = float(row["amount"])
+                dev_val = str(row["device_id"]) if pd.notna(row.get("device_id")) else None
+                ip_val = str(row["ip_address"]) if pd.notna(row.get("ip_address")) else None
 
-            # 2. Add current transaction to the running historical graph
-            s_id = str(row["sender_id"])
-            r_id = str(row["receiver_id"])
-            t_val = pd.to_datetime(row["timestamp"]).to_pydatetime()
-            amt_val = float(row["amount"])
-            dev_val = str(row["device_id"]) if pd.notna(row.get("device_id")) else None
-            ip_val = str(row["ip_address"]) if pd.notna(row.get("ip_address")) else None
+                graph.add_edge(
+                    s_id,
+                    r_id,
+                    key=str(row["transaction_id"]),
+                    timestamp=t_val,
+                    amount=amt_val,
+                    channel=str(row.get("channel", "mobile")),
+                    device_id=dev_val,
+                    ip_address=ip_val
+                )
 
-            graph.add_edge(
-                s_id,
-                r_id,
-                key=str(row["transaction_id"]),
-                timestamp=t_val,
-                amount=amt_val,
-                channel=str(row.get("channel", "mobile")),
-                device_id=dev_val,
-                ip_address=ip_val
-            )
+                if dev_val:
+                    if dev_val not in device_accounts:
+                        device_accounts[dev_val] = set()
+                    device_accounts[dev_val].add(s_id)
 
-            if dev_val:
-                if dev_val not in device_accounts:
-                    device_accounts[dev_val] = set()
-                device_accounts[dev_val].add(s_id)
-
-            if ip_val:
-                if ip_val not in ip_accounts:
-                    ip_accounts[ip_val] = set()
-                ip_accounts[ip_val].add(s_id)
+                if ip_val:
+                    if ip_val not in ip_accounts:
+                        ip_accounts[ip_val] = set()
+                    ip_accounts[ip_val].add(s_id)
 
         features_df = pd.DataFrame(rows)[FEATURE_NAMES]
         return features_df
